@@ -277,6 +277,8 @@ const DEFAULT_SETTINGS = {
   urssafBase: 'brut',      // 'brut' = sur tout l'encaissé · 'apres-shop' = après la part du shop
   shopRate: 30,
   shopBase: 'total',       // 'total' = 30 % du prix du projet · 'solde' = 30 % du paiement final seulement
+  rent: 650,               // loyer mensuel du shop, qui remplace la part du shop…
+  rentFrom: '2026-12',     // …à partir de ce mois (vide = toujours la part du shop)
   dayStart: 9,
   dayEnd: 20,
   defaultTime: '10:00',
@@ -436,21 +438,26 @@ function paymentsOf(p) {
   return out;
 }
 const allPayments = () => APP.state.projects.flatMap(paymentsOf);
+/** À partir de ce mois, plus de part du shop : un loyer fixe par mois. */
+const rentOn = (mk) => !!S().rentFrom && mk >= S().rentFrom;
 const shopCutFor = (pay) => (pay.kind !== 'final' ? 0 : round2((S().shopRate / 100) * (S().shopBase === 'solde' ? pay.amount : pay.p.price)));
 
 /** Résumé d'un mois. withPending = simulation « si tout ce qui est prévu ce mois est reçu ». */
 function monthSummary(mk, withPending = false) {
+  const rent = rentOn(mk);
   let gross = 0, dep = 0, fin = 0, shop = 0, nFinal = 0;
   for (const pay of allPayments()) {
     const date = pay.paidOn || (withPending ? pay.due : '');
     if (!date || monthKey(date) !== mk) continue;
     gross += pay.amount;
     if (pay.kind === 'deposit') dep += pay.amount;
-    else { fin += pay.amount; shop += shopCutFor(pay); nFinal++; }
+    else { fin += pay.amount; if (!rent) shop += shopCutFor(pay); nFinal++; }
   }
-  const base = S().urssafBase === 'apres-shop' ? gross - shop : gross;
+  if (rent) shop = Math.max(0, num(S().rent));
+  // Le loyer est une charge : il ne réduit pas la base URSSAF d'une micro-entreprise.
+  const base = !rent && S().urssafBase === 'apres-shop' ? gross - shop : gross;
   const urssaf = round2(Math.max(0, base) * S().urssafRate / 100);
-  return { gross: round2(gross), dep: round2(dep), fin: round2(fin), shop: round2(shop), urssaf, net: round2(gross - shop - urssaf), nFinal };
+  return { gross: round2(gross), dep: round2(dep), fin: round2(fin), shop: round2(shop), urssaf, net: round2(gross - shop - urssaf), nFinal, rent };
 }
 
 /** Repos : en plus du dimanche, il faut au moins un jour sans rendez-vous du lundi au samedi. */
@@ -2094,7 +2101,7 @@ function viewLibrary() {
       <div class="card-head"><span class="pill pill-on-accent">${fmtMonth(mk)}</span><a class="round on-accent" href="#comptes" aria-label="Ouvrir les comptes">${icon('right')}</a></div>
       <p class="accent-label" id="c-month">Il te reste ce mois-ci</p>
       <p class="accent-big">${money(done.net)}</p>
-      <p class="accent-note">Après la part du shop et l'URSSAF estimée.${sim.net !== done.net ? ` <strong>${money(sim.net)}</strong> prévus en fin de mois.` : ''}</p>
+      <p class="accent-note">Après ${done.rent ? 'le loyer du shop' : 'la part du shop'} et l'URSSAF estimée.${sim.net !== done.net ? ` <strong>${money(sim.net)}</strong> prévus en fin de mois.` : ''}</p>
       <div class="accent-tiles">
         <div class="tile"><span>Encaissé</span><strong>${money(done.gross)}</strong></div>
         <div class="tile"><span>À garder pour l'URSSAF</span><strong>${money(done.urssaf)}</strong></div>
@@ -2612,7 +2619,9 @@ function updateFormHints() {
   const shop = $('#shop-line');
   if (shop) {
     const cut = round2((S().shopRate / 100) * (S().shopBase === 'solde' ? finalAmount(p) : p.price));
-    shop.textContent = p.price > 0 ? `Part du shop (${pct(S().shopRate)}), déduite au paiement final : ${money(cut)}.` : '';
+    shop.textContent = p.price <= 0 ? ''
+      : p.date && rentOn(monthKey(p.date)) ? `Pas de part du shop sur ce projet : depuis ${fmtMonth(S().rentFrom).toLowerCase()}, tu paies un loyer de ${money(S().rent)} par mois.`
+      : `Part du shop (${pct(S().shopRate)}), déduite au paiement final : ${money(cut)}.`;
   }
   const sum = $('#pf-summary');
   if (sum) sum.textContent = [p.client.name || 'Nouvelle cliente', p.date ? `${fmt(p.date, { weekday: 'short', day: 'numeric', month: 'short' })}, ${fmtTime(p.time)}–${fmtTime(endTime(p))}` : '', p.price ? money(p.price) : ''].filter(Boolean).join(' · ');
@@ -2981,7 +2990,7 @@ function viewComptes() {
       <div class="card-head"><span class="pill pill-on-accent">${mode === 'sim' ? 'Prévu en fin de mois' : mk === cur ? 'Reçu à ce jour' : 'Bilan du mois'}</span></div>
       <p class="accent-label" id="c-net">Il te reste en ${monthName}</p>
       <p class="accent-big">${money(v.net)}</p>
-      <p class="accent-note">Après la part du shop et l'URSSAF estimée.</p>
+      <p class="accent-note">Après ${v.rent ? `le loyer du shop (${money(v.shop)})` : 'la part du shop'} et l'URSSAF estimée.</p>
       <div class="accent-tiles">
         <div class="tile"><span>Encaissé</span><strong>${money(v.gross)}</strong></div>
         <div class="tile"><span>À garder pour l'URSSAF</span><strong>${money(v.urssaf)}</strong></div>
@@ -2994,8 +3003,9 @@ function viewComptes() {
         <button type="button" data-action="fin-mode" data-view="sim" aria-pressed="${mode === 'sim'}">Prévu</button></div>` : '', 'c-detail')}
       <div class="breakdown">
         ${brow('Encaissé', `dont ${money(v.dep)} d'acomptes`, money(v.gross), 1, '')}
-        ${brow(`Part du shop · ${pct(s.shopRate)}`, `sur ${plural(v.nFinal, 'projet soldé', 'projets soldés')}`, '− ' + money(v.shop), frac(v.shop), 'gold')}
-        ${brow(`URSSAF · ${pct(s.urssafRate)}`, s.urssafBase === 'apres-shop' ? 'après la part du shop' : 'sur tout ce que tu encaisses', '− ' + money(v.urssaf), frac(v.urssaf), 'bad')}
+        ${v.rent ? brow('Loyer du shop', `${money(v.shop)} par mois depuis ${fmtMonth(s.rentFrom).toLowerCase()} · plus de part sur les projets`, '− ' + money(v.shop), frac(v.shop), 'gold')
+          : brow(`Part du shop · ${pct(s.shopRate)}`, `sur ${plural(v.nFinal, 'projet soldé', 'projets soldés')}`, '− ' + money(v.shop), frac(v.shop), 'gold')}
+        ${brow(`URSSAF · ${pct(s.urssafRate)}`, !v.rent && s.urssafBase === 'apres-shop' ? 'après la part du shop' : 'sur tout ce que tu encaisses', '− ' + money(v.urssaf), frac(v.urssaf), 'bad')}
         ${brow('Il te reste', '', money(v.net), frac(v.net), 'good', true)}
       </div>
       <p class="hint">${mode === 'sim' ? '« Prévu » compte aussi les paiements attendus ce mois-ci, comme s’ils étaient reçus. ' : ''}Les taux se changent dans <a href="#reglages">Réglages</a>.</p>
@@ -3155,7 +3165,9 @@ function viewReglages() {
       <div>
         <div class="set-row"><label class="label" for="set-urssafRate">Taux URSSAF</label>${numIn('urssafRate', s.urssafRate, '%', '0.1')}</div>
         <div class="set-row"><span class="label" id="lbl-urssafBase">L'URSSAF se calcule sur<span class="hint">En micro-entreprise, en général tout l'encaissé.</span></span>${opt('urssafBase', s.urssafBase, [['brut', 'Tout l’encaissé'], ['apres-shop', 'Après le shop']])}</div>
-        <div class="set-row"><label class="label" for="set-shopRate">Part du shop</label>${numIn('shopRate', s.shopRate, '%', '1')}</div>
+        <div class="set-row"><label class="label" for="set-rent">Loyer du shop<span class="hint">Remplace la part du shop, chaque mois.</span></label>${numIn('rent', s.rent, '€ / mois', '1')}</div>
+        <div class="set-row"><label class="label" for="set-rentFrom">Loyer à partir de<span class="hint">Avant ce mois, la part du shop s’applique. Vide : toujours la part du shop.</span></label><input class="input" type="month" id="set-rentFrom" data-setting="rentFrom" value="${esc(s.rentFrom || '')}" placeholder="AAAA-MM"></div>
+        <div class="set-row"><label class="label" for="set-shopRate">Part du shop<span class="hint">${s.rentFrom ? `jusqu’à ${fmtMonth(addMonths(s.rentFrom, -1)).toLowerCase()}` : 'sur chaque projet'}</span></label>${numIn('shopRate', s.shopRate, '%', '1')}</div>
         <div class="set-row"><span class="label" id="lbl-shopBase">La part du shop porte sur</span>${opt('shopBase', s.shopBase, [['total', 'Prix total'], ['solde', 'Paiement final']])}</div>
       </div>
     </section>
@@ -3221,7 +3233,8 @@ function viewReglages() {
 function onSettingChange(el) {
   const key = el.dataset.setting;
   let val = el.value;
-  if (['urssafRate', 'shopRate', 'defaultDuration'].includes(key)) val = Math.max(0, num(val));
+  if (['urssafRate', 'shopRate', 'defaultDuration', 'rent'].includes(key)) val = Math.max(0, num(val));
+  if (key === 'rentFrom') val = /^\d{4}-\d{2}$/.test(String(val).trim()) ? String(val).trim() : '';
   if (['dayStart', 'dayEnd', 'autoLock'].includes(key)) val = Number(val);
   if (key === 'defaultRemind') val = val === '' ? null : Number(val);
   if (key === 'autoNeedle' || key === 'notifDaily') val = val === 'true';
