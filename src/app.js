@@ -274,11 +274,12 @@ const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); retu
    ========================================================= */
 const DEFAULT_SETTINGS = {
   urssafRate: 25.6,
-  urssafBase: 'brut',      // 'brut' = sur tout l'encaissé · 'apres-shop' = après la part du shop
+  urssafBase: 'apres-loyer', // 'brut' = tout l'encaissé · 'apres-loyer' = après le loyer · 'apres-shop' = après la part du shop ou le loyer
   shopRate: 30,
   shopBase: 'total',       // 'total' = 30 % du prix du projet · 'solde' = 30 % du paiement final seulement
   rent: 650,               // loyer mensuel du shop, qui remplace la part du shop…
   rentFrom: '2026-12',     // …à partir de ce mois (vide = toujours la part du shop)
+  fixedRest: [0, 6],       // jours de repos fixes (0 = lundi … 6 = dimanche)
   dayStart: 9,
   dayEnd: 20,
   defaultTime: '10:00',
@@ -334,6 +335,9 @@ function normProject(p) {
 function normalize(s) {
   s = s && typeof s === 'object' ? s : emptyState();
   s.settings = { ...DEFAULT_SETTINGS, ...(s.settings || {}) };
+  if (!Array.isArray(s.settings.fixedRest)) s.settings.fixedRest = [0, 6];
+  // Novembre 2026 : l'URSSAF se calcule désormais après le loyer (une seule fois ; Lucile peut revenir en arrière).
+  if (!s.settings.urssafLoyerV1) { if (s.settings.urssafBase === 'brut') s.settings.urssafBase = 'apres-loyer'; s.settings.urssafLoyerV1 = true; }
   if (!['lisible', 'livre'].includes(s.settings.font)) s.settings.font = 'lisible';
   if (!['parchemin', 'nuit'].includes(s.settings.ambiance)) s.settings.ambiance = 'parchemin';
   s.projects = (s.projects || []).map(normProject);
@@ -419,6 +423,9 @@ const findP = (id) => APP.state.projects.find((p) => p.id === id);
 const clientLabel = (p) => p.client.name || 'Cliente sans prénom';
 const projLabel = (p) => { const si = APP.state ? sessionInfo(p) : null; return (p.title || 'Projet sans titre') + (si ? ` · séance ${si.i}/${si.n}` : ''); };
 const isRestMarked = (d) => !!(APP.state.rest[d] && APP.state.rest[d].on);
+const fixedRestDays = () => (S().fixedRest || []).slice().sort();
+const isFixedRest = (d) => fixedRestDays().includes(weekday(d));
+const isRest = (d) => isFixedRest(d) || isRestMarked(d);
 const methodLabel = (m) => (m === 'virement' ? 'Virement' : 'PayPal');
 
 const finalAmount = (p) => Math.max(0, round2(p.price - (p.deposit.enabled ? p.deposit.amount : 0)));
@@ -454,25 +461,36 @@ function monthSummary(mk, withPending = false) {
     else { fin += pay.amount; if (!rent) shop += shopCutFor(pay); nFinal++; }
   }
   if (rent) shop = Math.max(0, num(S().rent));
-  // Le loyer est une charge : il ne réduit pas la base URSSAF d'une micro-entreprise.
-  const base = !rent && S().urssafBase === 'apres-shop' ? gross - shop : gross;
+  const ub = S().urssafBase;
+  const afterShop = ub === 'apres-shop' || (ub === 'apres-loyer' && rent);
+  const base = afterShop ? gross - shop : gross;
   const urssaf = round2(Math.max(0, base) * S().urssafRate / 100);
-  return { gross: round2(gross), dep: round2(dep), fin: round2(fin), shop: round2(shop), urssaf, net: round2(gross - shop - urssaf), nFinal, rent };
+  return { gross: round2(gross), dep: round2(dep), fin: round2(fin), shop: round2(shop), urssaf, net: round2(gross - shop - urssaf), nFinal, rent, afterShop };
 }
 
-/** Repos : en plus du dimanche, il faut au moins un jour sans rendez-vous du lundi au samedi. */
+/** Repos : les jours de repos fixes (lundi et dimanche par défaut) restent libres,
+    et la semaine garde au moins deux jours sans rendez-vous. */
 function restInfo(ws, extra) {
   const days = [...Array(7)].map((_, i) => addDays(ws, i));
   const busy = (d) => activeOn(d, extra && extra.excludeId) || (extra && extra.date === d);
-  const free = days.slice(0, 6).filter((d) => !busy(d));
-  const sundayBusy = busy(days[6]);
-  return { ws, days, free, sundayBusy, ok: free.length >= 1 && !sundayBusy };
+  const fixed = days.filter(isFixedRest);
+  const fixedBusy = fixed.filter(busy);
+  const free = days.filter((d) => !isFixedRest(d) && !busy(d));
+  const restCount = fixed.length - fixedBusy.length + free.length;
+  return { ws, days, free, fixedBusy, restCount, ok: !fixedBusy.length && restCount >= 2 };
 }
 function restMessage(info) {
   const parts = [];
-  if (info.free.length === 0) parts.push('pas encore de jour libre en plus du dimanche');
-  if (info.sundayBusy) parts.push('un rendez-vous tombe un dimanche');
+  if (info.fixedBusy.length) parts.push(`un rendez-vous tombe ${info.fixedBusy.map((d) => 'le ' + WD_LONG[weekday(d)].toLowerCase()).join(' et ')}, ton jour de repos`);
+  if (info.restCount < 2) parts.push('moins de deux jours de repos');
   return `Semaine du ${fmtLong(info.ws)} : ${parts.join(' et ')}. Garde-toi deux jours de repos : tu peux en protéger un depuis la vue Jour.`;
+}
+/** « Lundi et dimanche au calme, et 2 jours libres en plus. » */
+function restOkText(info) {
+  const names = fixedRestDays().map((i) => WD_LONG[i].toLowerCase());
+  const lab = names.length > 1 ? names.slice(0, -1).join(', ') + ' et ' + names[names.length - 1] : names[0] || '';
+  const extra = info.free.length ? plural(info.free.length, 'jour libre', 'jours libres') : '';
+  return lab ? `${cap(lab)} au calme${extra ? `, et ${extra} en plus` : ''}.` : `${cap(extra)}.`;
 }
 
 /** Prévision de stock pour un article consommé par projet. */
@@ -627,7 +645,7 @@ function seedDemo() {
   mk(-2, 2, '10:00', 4, 'Léna', 'lena.reads', 'Serpent et roses, mollet', 520, 150, 'virement', { notes: 'Grande pièce, prévoir une pause à mi-séance.' });
   mk(-1, 1, '15:00', 3, 'Inès', 'ines.noctua', 'Papillon de nuit, sternum', 420, 120, 'paypal');
   mk(-1, 4, '11:00', 2.5, 'Chloé', 'chloe.grimoire', 'Clé ancienne, poignet', 180, 60, 'paypal');
-  mk(0, 0, '10:00', 4, 'Manon', 'manon.wildflower', 'Bouquet sauvage, omoplate', 450, 150, 'virement');
+  mk(0, 1, '10:00', 4, 'Manon', 'manon.wildflower', 'Bouquet sauvage, omoplate', 450, 150, 'virement');
   mk(0, 2, '14:00', 2, 'Sarah', 'sarah.phases', 'Phases de lune, nuque', 160, 0, 'paypal');
   const cam = mk(0, 4, '15:00', 3.5, 'Camille', 'camille.ravenbook', 'Corbeau sur grimoire, épaule', 480, 150, 'paypal',
     { notes: 'Elle veut des plumes qui débordent sur la clavicule. Apporter la version 2 du croquis.' });
@@ -1388,7 +1406,7 @@ function notifPlan() {
       if (fin.length) parts.push(named ? `Paiement final à noter : ${fin.map((x) => clientLabel(x.p)).join(', ')}` : plural2(fin.length, 'paiement final à noter', 'paiements finaux à noter'));
       const it = needles();
       if (it) { const f = forecast(it); if (f.orderBy && (f.orderBy === d || (i === 0 && f.orderBy < d))) parts.push(`Commander des ${it.name.toLowerCase()}`); }
-      if (weekday(d) === 0 && !restInfo(d).ok) parts.push('Pas encore de 2e jour de repos cette semaine');
+      if (weekday(d) === 0 && !restInfo(d).ok) parts.push('Repos de la semaine à protéger');
       if (parts.length) out.push({ cle: 'jour:' + d, envoyer_le: when.toISOString(), titre: weekday(d) === weekday(t) && i === 0 ? 'Ta journée' : `Ta journée · ${fmt(d, { weekday: 'long', day: 'numeric' })}`, corps: parts.join(' · '), lien: './#bibliotheque' });
     }
     for (const p of active().filter((x) => sketchRemindOn(x) && (sketchRemindOn(x) === d || x.sketch.due === d))) {
@@ -2042,7 +2060,7 @@ function weekStrip(ws) {
   return `<ol class="week-strip">${[...Array(7)].map((_, i) => {
     const d = addDays(ws, i);
     const n = active().filter((p) => p.date === d).length;
-    const rest = i === 6 || isRestMarked(d);
+    const rest = isRest(d);
     const state = n ? 'busy' : rest ? 'rest' : 'free';
     const lab = n ? plural(n, 'rendez-vous', 'rendez-vous') : rest ? 'repos' : 'libre';
     return `<li><button type="button" class="day-pill ${state} ${d === t ? 'is-today' : ''}" data-action="goto-day" data-date="${d}" aria-label="${esc(cap(fmtDay(d)))} : ${lab}">
@@ -2064,7 +2082,7 @@ function viewLibrary() {
   const q = quoteOfDay();
   const lede = todayList.length
     ? `Aujourd'hui : ${todayList.map((p) => `${clientLabel(p)} à ${fmtTime(p.time)}`).join(', ')}.`
-    : isRestMarked(t) || weekday(t) === 6 ? "Aujourd'hui est un jour de repos. Prends soin de toi." : "Aucun rendez-vous aujourd'hui.";
+    : isRest(t) ? "Aujourd'hui est un jour de repos. Prends soin de toi." : "Aucun rendez-vous aujourd'hui.";
 
   const left = `
     ${pageHead(cap(fmtDay(t)), `Hello, ${esc(S().profileName || 'PrettyCrea')}`, '', 'h1', `<p class="lede">${esc(lede)}</p>`)}<!--/head-->
@@ -2092,7 +2110,7 @@ function viewLibrary() {
     <section class="card" aria-labelledby="c-week">
       ${cardHead('moon', 'Ta semaine', `<span class="pill ${info.ok ? 'ok' : 'rest'}">${info.ok ? 'Repos respecté' : 'Repos à prévoir'}</span>`, 'c-week')}
       ${weekStrip(ws)}
-      <p class="small ${info.ok ? 'muted' : ''}">${info.ok ? `${cap(plural(info.free.length, 'jour libre', 'jours libres'))} en plus du dimanche. Touche un jour pour l'ouvrir.` : esc(restMessage(info))}</p>
+      <p class="small ${info.ok ? 'muted' : ''}">${info.ok ? `${restOkText(info)} Touche un jour pour l'ouvrir.` : esc(restMessage(info))}</p>
     </section>`;
 
   const right = `
@@ -2182,9 +2200,9 @@ function monthGrid(weeks) {
         const list = projectsOn(d);
         const sk = sketchesOn(d);
         const rest = isRestMarked(d);
-        const cls = [monthKey(d) !== monthKey(c) && 'out', d === t && 'today', i === 6 && 'sun', rest && 'rest', d === c && 'is-sel'].filter(Boolean).join(' ');
+        const cls = [monthKey(d) !== monthKey(c) && 'out', d === t && 'today', isFixedRest(d) && 'sun', rest && 'rest', d === c && 'is-sel'].filter(Boolean).join(' ');
         const items = [...list.map((p) => `<span class="m-name ${p.status}"><b>${esc(clientLabel(p))}</b> ${fmtTime(p.time)}</span>`), ...sk.map((p) => `<span class="m-name sketch">Croquis ${esc(clientLabel(p))}</span>`)];
-        const aria = cap(fmtDay(d)) + (rest || i === 6 ? ', repos' : '') + (list.length ? `, ${plural(list.length, 'rendez-vous', 'rendez-vous')}` : '');
+        const aria = cap(fmtDay(d)) + (isRest(d) ? ', repos' : '') + (list.length ? `, ${plural(list.length, 'rendez-vous', 'rendez-vous')}` : '');
         return `<div class="m-cell ${cls}" data-action="cell" data-date="${d}">
           <button type="button" class="m-num" data-action="cell" data-date="${d}" aria-label="${esc(aria)}" aria-pressed="${d === c}">${fromISO(d).getDate()}</button>
           <button type="button" class="round sm m-add" tabindex="-1" data-action="new-at" data-date="${d}" aria-label="Ajouter un projet le ${esc(fmtDay(d))}">${icon('plus')}</button>
@@ -2199,7 +2217,7 @@ function monthGrid(weeks) {
 function plannerDay(d) {
   const t = today();
   const list = projectsOn(d), sk = sketchesOn(d);
-  const rest = weekday(d) === 6 || isRestMarked(d);
+  const rest = isRest(d);
   return `<section class="pday ${d === t ? 'is-today' : ''} ${rest ? 'is-rest' : ''}" data-action="new-at" data-date="${d}" aria-label="${esc(cap(fmtDay(d)))}">
     <header class="pday-head">
       <button type="button" class="pday-title" data-action="goto-day" data-date="${d}"><span class="pd-wd">${WD_LONG[weekday(d)]}</span> <span class="pd-d">${fromISO(d).getDate()} ${fmt(d, { month: 'short' })}</span></button>
@@ -2220,7 +2238,7 @@ function weekNotes(ws) {
   const deps = allPayments().filter((x) => !x.paidOn && x.kind === 'deposit' && x.due >= ws && x.due <= we);
   return `<section class="card" aria-labelledby="c-notes">
     ${cardHead('feather', 'Notes de la semaine', '', 'c-notes')}
-    <div class="restline ${info.ok ? '' : 'is-warn'}"><span class="ic">${icon('moon')}</span><span>${info.ok ? `Repos respecté : ${plural(info.free.length, 'jour libre', 'jours libres')} en plus du dimanche.` : esc(restMessage(info))}</span></div>
+    <div class="restline ${info.ok ? '' : 'is-warn'}"><span class="ic">${icon('moon')}</span><span>${info.ok ? `Repos respecté. ${restOkText(info)}` : esc(restMessage(info))}</span></div>
     ${sk.length || deps.length ? `<ul class="rows">
       ${sk.map((p) => row({ ic: 'pencil', title: `Croquis pour ${clientLabel(p)}`, sub: `À envoyer le ${fmtLong(p.sketch.due)}`, id: p.id, level: p.sketch.due < today() ? 'late' : '' })).join('')}
       ${deps.map((x) => row({ ic: 'euro', title: `Acompte de ${clientLabel(x.p)}`, sub: `Attendu le ${fmtLong(x.due)}`, id: x.p.id, amt: money(x.amount), check: 'deposit', level: x.due < today() ? 'late' : '' })).join('')}
@@ -2248,8 +2266,8 @@ function dayDetails(d) {
   const t = today();
   const list = projectsOn(d), sk = sketchesOn(d);
   const deps = allPayments().filter((x) => !x.paidOn && x.kind === 'deposit' && x.due === d);
-  const sun = weekday(d) === 6, rest = isRestMarked(d);
-  const status = sun ? 'Dimanche : ton jour de repos fixe.' : rest ? 'Jour de repos.' : list.some((p) => p.status !== 'annule') ? 'Jour travaillé.' : 'Jour libre.';
+  const sun = isFixedRest(d), rest = isRestMarked(d);
+  const status = sun ? `${WD_LONG[weekday(d)]} : ton jour de repos fixe.` : rest ? 'Jour de repos.' : list.some((p) => p.status !== 'annule') ? 'Jour travaillé.' : 'Jour libre.';
   return `
   ${pageHead(d === t ? "Aujourd'hui" : 'Jour choisi', cap(fmtDay(d)), `<button class="btn primary sm" type="button" data-action="new-at" data-date="${d}">${icon('plus')} Ajouter</button>`, 'h2')}
   <div class="restline ${sun || rest ? 'is-rest' : ''}"><span class="ic">${icon('moon')}</span><span>${status}${rest && list.length ? ' Attention : un rendez-vous y est prévu.' : ''}</span>
@@ -2281,7 +2299,7 @@ function timeGrid(d) {
   const now = d === t && nowMin() >= h0 * 60 && nowMin() <= h1 * 60 ? `<div class="tg-now" style="top:${((nowMin() - h0 * 60) / (H * 60)) * 100}%"></div>` : '';
   return `<div class="tg" style="--rows:${H}">
     <div class="tg-hours" aria-hidden="true">${[...Array(H)].map((_, i) => `<div>${h0 + i}h</div>`).join('')}</div>
-    <div class="tg-col ${weekday(d) === 6 ? 'sun' : ''} ${isRestMarked(d) ? 'rest' : ''}" data-action="new-slot" data-date="${d}">
+    <div class="tg-col ${isFixedRest(d) ? 'sun' : ''} ${isRestMarked(d) ? 'rest' : ''}" data-action="new-slot" data-date="${d}">
       ${now}
       ${placed.map(({ p, start, end, lane }) => {
         const top = Math.max(0, (start - h0 * 60) / (H * 60)) * 100;
@@ -2628,11 +2646,11 @@ function updateFormHints() {
   const calm = [], warn = [];
   // Les conseils de repos ne s'affichent que pour un nouveau projet ou une date modifiée.
   if (p.date && p.status !== 'annule' && p.date !== draftOrigDate) {
-    if (weekday(p.date) === 6) calm.push("C'est un dimanche, ton jour de repos.");
+    if (isFixedRest(p.date)) calm.push(`C'est un ${WD_LONG[weekday(p.date)].toLowerCase()}, ton jour de repos.`);
     if (isRestMarked(p.date)) calm.push('Tu avais marqué ce jour comme jour de repos.');
-    if (!activeOn(p.date, p.id) && weekday(p.date) !== 6) {
+    if (!activeOn(p.date, p.id) && !isFixedRest(p.date)) {
       const info = restInfo(startOfWeek(p.date), { date: p.date, excludeId: p.id });
-      if (info.free.length === 0) calm.push(`Avec ce rendez-vous, la semaine du ${fmtLong(info.ws)} n'aurait plus de jour libre en plus du dimanche.`);
+      if (info.restCount < 2) calm.push(`Avec ce rendez-vous, la semaine du ${fmtLong(info.ws)} aurait moins de deux jours de repos.`);
     }
   }
   if (p.deposit.enabled && p.deposit.amount > p.price && p.price > 0) warn.push("L'acompte est plus élevé que le prix total.");
@@ -3005,7 +3023,7 @@ function viewComptes() {
         ${brow('Encaissé', `dont ${money(v.dep)} d'acomptes`, money(v.gross), 1, '')}
         ${v.rent ? brow('Loyer du shop', `${money(v.shop)} par mois depuis ${fmtMonth(s.rentFrom).toLowerCase()} · plus de part sur les projets`, '− ' + money(v.shop), frac(v.shop), 'gold')
           : brow(`Part du shop · ${pct(s.shopRate)}`, `sur ${plural(v.nFinal, 'projet soldé', 'projets soldés')}`, '− ' + money(v.shop), frac(v.shop), 'gold')}
-        ${brow(`URSSAF · ${pct(s.urssafRate)}`, !v.rent && s.urssafBase === 'apres-shop' ? 'après la part du shop' : 'sur tout ce que tu encaisses', '− ' + money(v.urssaf), frac(v.urssaf), 'bad')}
+        ${brow(`URSSAF · ${pct(s.urssafRate)}`, v.afterShop ? (v.rent ? 'après le loyer' : 'après la part du shop') : 'sur tout ce que tu encaisses', '− ' + money(v.urssaf), frac(v.urssaf), 'bad')}
         ${brow('Il te reste', '', money(v.net), frac(v.net), 'good', true)}
       </div>
       <p class="hint">${mode === 'sim' ? '« Prévu » compte aussi les paiements attendus ce mois-ci, comme s’ils étaient reçus. ' : ''}Les taux se changent dans <a href="#reglages">Réglages</a>.</p>
@@ -3150,6 +3168,8 @@ function viewReglages() {
     <section class="card" aria-labelledby="s-agenda">
       ${cardHead('calendar', 'Agenda', '', 's-agenda')}
       <div>
+        <div class="set-row stack"><span class="label" id="lbl-fixedRest">Jours de repos fixes<span class="hint">En repos chaque semaine.</span></span>
+          <div class="seg rest-days" role="group" aria-labelledby="lbl-fixedRest">${WD_SHORT.map((w, i) => `<label><input type="checkbox" data-fixed-rest="${i}" ${fixedRestDays().includes(i) ? 'checked' : ''}>${w}</label>`).join('')}</div></div>
         <div class="set-row"><label class="label" for="set-dayStart">Début de journée</label><select class="select" id="set-dayStart" data-setting="dayStart">${hours.map((h) => `<option value="${h}" ${h === Number(s.dayStart) ? 'selected' : ''}>${h}h</option>`).join('')}</select></div>
         <div class="set-row"><label class="label" for="set-dayEnd">Fin de journée</label><select class="select" id="set-dayEnd" data-setting="dayEnd">${hours.slice(1).map((h) => `<option value="${h}" ${h === Number(s.dayEnd) ? 'selected' : ''}>${h}h</option>`).join('')}<option value="24" ${Number(s.dayEnd) === 24 ? 'selected' : ''}>24h</option></select></div>
         <div class="set-row"><label class="label" for="set-defaultTime">Heure proposée</label><input class="input" type="time" id="set-defaultTime" data-setting="defaultTime" value="${s.defaultTime}"></div>
@@ -3164,7 +3184,7 @@ function viewReglages() {
       ${cardHead('ledger', 'Comptes', '', 's-fin')}
       <div>
         <div class="set-row"><label class="label" for="set-urssafRate">Taux URSSAF</label>${numIn('urssafRate', s.urssafRate, '%', '0.1')}</div>
-        <div class="set-row"><span class="label" id="lbl-urssafBase">L'URSSAF se calcule sur<span class="hint">En micro-entreprise, en général tout l'encaissé.</span></span>${opt('urssafBase', s.urssafBase, [['brut', 'Tout l’encaissé'], ['apres-shop', 'Après le shop']])}</div>
+        <div class="set-row stack"><span class="label" id="lbl-urssafBase">L'URSSAF se calcule sur<span class="hint">En micro-entreprise, en général tout l'encaissé.</span></span>${opt('urssafBase', s.urssafBase, [['brut', 'Tout l’encaissé'], ['apres-loyer', 'Après le loyer'], ['apres-shop', 'Après loyer ou part du shop']])}</div>
         <div class="set-row"><label class="label" for="set-rent">Loyer du shop<span class="hint">Remplace la part du shop, chaque mois.</span></label>${numIn('rent', s.rent, '€ / mois', '1')}</div>
         <div class="set-row"><label class="label" for="set-rentFrom">Loyer à partir de<span class="hint">Avant ce mois, la part du shop s’applique. Vide : toujours la part du shop.</span></label><input class="input" type="month" id="set-rentFrom" data-setting="rentFrom" value="${esc(s.rentFrom || '')}" placeholder="AAAA-MM"></div>
         <div class="set-row"><label class="label" for="set-shopRate">Part du shop<span class="hint">${s.rentFrom ? `jusqu’à ${fmtMonth(addMonths(s.rentFrom, -1)).toLowerCase()}` : 'sur chaque projet'}</span></label>${numIn('shopRate', s.shopRate, '%', '1')}</div>
@@ -3414,7 +3434,7 @@ const ACTIONS = {
     const all = sessionsOf(p);
     const last = all[all.length - 1];
     let d = addDays(last.date, 28);
-    while (weekday(d) === 6 || isRestMarked(d)) d = addDays(d, 1);
+    for (let k = 0; k < 7 && isRest(d); k++) d = addDays(d, 1);
     const tpl = { ...clone(p), id: uid(), groupId: p.groupId, date: d, status: 'prevu', updatedAt: 0, createdAt: new Date().toISOString(),
       deposit: { enabled: false, amount: 0, due: '', paidOn: '' }, final: { paidOn: '' }, sketch: { due: '', remindDays: null, remindDate: '', remindTime: '', sent: false } };
     $('#sheet').close(); render();
@@ -3494,7 +3514,7 @@ const ACTIONS = {
     const inCal = APP.route === 'agenda';
     let d = inCal && APP.cal.cursor && APP.cal.cursor > today() ? APP.cal.cursor : today();
     if (inCal && APP.cal.view === 'week' && APP.cal.cursor > today()) d = startOfWeek(APP.cal.cursor);
-    while (weekday(d) === 6 || isRestMarked(d)) d = addDays(d, 1);
+    for (let k = 0; k < 7 && isRest(d); k++) d = addDays(d, 1);
     openProject(null, { date: d });
   },
   'open-project': (el) => openProject(el.dataset.id),
@@ -3594,6 +3614,13 @@ document.addEventListener('change', (e) => {
   if (el.matches('[data-show-pw]')) { $$('input[type="password"], input[data-was-pw]').forEach((i) => { i.type = el.checked ? 'text' : 'password'; i.toggleAttribute('data-was-pw', true); }); return; }
   if (el.id === 'profile-photo') { const f = el.files && el.files[0]; if (f) onProfilePhoto(f).catch(() => toast("Cette image n'a pas pu être lue. Essaie un fichier JPG ou PNG.")); return; }
   if (el.matches('[data-setting]')) { onSettingChange(el); return; }
+  if (el.matches('[data-fixed-rest]')) {
+    const set = new Set(fixedRestDays()); const i = Number(el.dataset.fixedRest);
+    if (el.checked) set.add(i); else set.delete(i);
+    S().fixedRest = [...set].sort(); APP.state.settingsAt = Date.now();
+    save(); render();
+    return;
+  }
   if (el.id === 'set-remember') {
     if (el.checked) { APP.remember = true; saveRemember(); toast('Cet appareil restera connecté.'); }
     else { forgetRemember(); toast('Le mot de passe sera demandé à chaque ouverture.'); }

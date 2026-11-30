@@ -1282,3 +1282,9 @@ body { background-attachment: scroll; }
 /* Rester connectée */
 .remember-hint { margin: -6px 0 0 calc(1.3em + 10px); font-size: 0.86rem; }
 input.toggle { width: 1.5em; height: 1.5em; accent-color: var(--accent); flex: none; cursor: pointer; }
+
+/* Réglages : choix longs sous leur libellé */
+.set-row.stack { grid-template-columns: minmax(0, 1fr); }
+.set-row.stack .seg { justify-self: start; }
+.rest-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); width: 100%; border-radius: 14px; }
+.rest-days label { padding-inline: 0.2em; border-radius: 10px; }
